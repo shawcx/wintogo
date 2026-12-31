@@ -15,7 +15,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from wintogo.core import bcd, customize, disks, iso, pipeline, target, vhdx, wim  # noqa: E402
+from wintogo import cli  # noqa: E402
+from wintogo.core import bcd, customize, disks, iso, media, pipeline, target, vhdx, wim  # noqa: E402
 from wintogo.core.util import Reporter, WinToGoError, setup_environment  # noqa: E402
 
 setup_environment()  # macOS: find Homebrew's and .deps/'s tools
@@ -386,6 +387,162 @@ class TargetTests(unittest.TestCase):
             self.assertIn("Windows", out.stdout)
             t.finish(Reporter(io.StringIO()))
             self.assertFalse(Path(t.windows_volume).exists())
+
+
+def minimal_hive():
+    """An empty registry hive: a header and one block with just the root key
+    and its (empty) security descriptor."""
+    none, root_at, security_at = 0xFFFFFFFF, 32, 120  # offsets in the block
+    root = struct.pack("<2sHQ15IHH", b"nk", 0x2C, 0, 0, none, 0, 0, none, none, 0, none,
+                       security_at, none, 0, 0, 0, 0, 0, 4, 0) + b"ROOT"
+    security = struct.pack("<2sHIIII", b"sk", 0, security_at, security_at, 1, 0)
+    cells = b"".join(struct.pack("<i", -size) + data.ljust(size - 4, b"\0")
+                     for size, data in ((security_at - root_at, root), (24, security)))
+    free = 4096 - root_at - len(cells)
+    block = (struct.pack("<4sIIQQI", b"hbin", 0, 4096, 0, 0, 0) + cells
+             + struct.pack("<i", free)).ljust(4096, b"\0")
+    header = struct.pack("<4sIIQIIIIII", b"regf", 1, 1, 0, 1, 3, 0, 1, 32, 4096)
+    header = (header + struct.pack("<I", 1)).ljust(508, b"\0")
+    checksum = 0
+    for (word,) in struct.iter_unpack("<I", header):
+        checksum ^= word
+    return (header + struct.pack("<I", checksum)).ljust(4096, b"\0") + block
+
+
+def _has_hivex():
+    try:
+        import hivex  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+class InstallerTests(unittest.TestCase):
+    def test_answer_file(self):
+        text = customize.build_unattend(customize.installer_options(), installer=True)
+        ET.fromstring(text.encode())
+        self.assertIn("BypassNRO", text)
+        self.assertIn("HideOnlineAccountScreens", text)
+        self.assertNotIn("PreventDeviceEncryption", text)
+        opts = customize.installer_options()
+        opts.disable_bitlocker, opts.skip_online_account = True, False
+        text = customize.build_unattend(opts, installer=True)
+        self.assertIn("PreventDeviceEncryption", text)
+        self.assertNotIn("BypassNRO", text)
+        # A portable drive gets these offline instead.
+        self.assertNotIn("reg.exe", customize.build_unattend(customize.Options()))
+
+    def test_command_line(self):
+        def options(*flags):
+            with mock.patch.object(pipeline, "create_installer") as create, \
+                    mock.patch("sys.stderr", io.StringIO()):
+                cli.main(["installer", "--iso", "x.iso", "--target", "x.img", *flags])
+            return create.call_args.kwargs["options"]
+
+        opts = options("--account", "bob")
+        self.assertEqual((opts.bypass_requirements, opts.skip_online_account, opts.portable,
+                          opts.disable_bitlocker, opts.local_account),
+                         (True, True, False, False, "bob"))
+        opts = options("--keep-requirements", "--no-bitlocker")
+        self.assertEqual((opts.bypass_requirements, opts.disable_bitlocker), (False, True))
+        opts = options("--no-customize")
+        self.assertFalse(opts.bypass_requirements or opts.wants_installer_unattend)
+
+    def test_small_drive_is_refused_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake_iso, img = Path(d) / "win.iso", Path(d) / "out.img"
+            fake_iso.write_bytes(b"\0" * (1 << 20))
+            img.write_bytes(b"precious")
+            with mock.patch.object(pipeline, "require"), \
+                    self.assertRaisesRegex(WinToGoError, "too small"):
+                pipeline.create_installer(fake_iso, img, Reporter(io.StringIO()),
+                                          image_size=10 << 20)
+            self.assertEqual(img.read_bytes(), b"precious")
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["out.img", "win.iso"])
+
+    @unittest.skipUnless(_has_hivex() and all(shutil.which(c) for c in (
+        "sgdisk", "mkfs.vfat", "mcopy", "mmd", "wimlib-imagex")),
+        "needs gdisk, dosfstools, mtools, wimtools and hivex")
+    def test_media(self):
+        """The fake ISO's files reach the FAT32 partition, with the images changed."""
+        for image, solid in (("install.wim", []), ("install.esd", ["--solid"])):
+            with self.subTest(image), tempfile.TemporaryDirectory() as d:
+                self._check_media(Path(d), image, solid)
+
+    def _check_media(self, d, image, solid):
+        def wimlib(*args):
+            subprocess.run(["wimlib-imagex", *map(str, args)], check=True, capture_output=True)
+
+        root, work, pe, windows = (d / n for n in ("iso", "work", "pe", "windows"))
+        for path, data in ((root / "efi/boot/bootx64.efi", b"loader"), (root / "setup.exe", b"setup"),
+                           (root / "sources/big.cab", os.urandom(1 << 20)),
+                           (pe / "Windows/System32/config/SYSTEM", minimal_hive()),
+                           (windows / "a.bin", os.urandom(900 << 10)),
+                           (windows / "b.bin", os.urandom(900 << 10))):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        work.mkdir()
+        boot_wim, install = root / "sources/boot.wim", root / "sources" / image
+        wimlib("capture", pe, boot_wim, "WinPE")
+        wimlib("append", pe, boot_wim, "Setup", "--boot")
+        wimlib("capture", windows, install, "Windows", *solid)
+        before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        self.assertEqual(wim.boot_index(boot_wim), 2)
+
+        editions = wim.parse_editions(SAMPLE_XML)[:1]
+        reporter = Reporter(io.StringIO())
+        t = target.ImageTarget(d / "out.img", 128 << 20, work, target.MEDIA_PARTITIONS)
+        t.partition()
+        t.format_esp(media.LABEL, cluster_sectors=None)
+        with mock.patch.multiple(media, FAT32_MAX_FILE=(1 << 20) + 4096, SPLIT_MIB=1,
+                                 BIG_FILE=512 << 10):
+            files = media.prepare(root, editions, install, customize.installer_options(),
+                                  work, reporter)
+            media.copy_files(files, t, reporter)
+        t.finish(reporter)
+        self.assertEqual({p: p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
+
+        out = d / "out"
+        out.mkdir()
+        subprocess.run(["mcopy", "-s", "-Q", "-i", t.esp_mtools, "::/", out], check=True,
+                       env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+        self.assertEqual({p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()},
+                         {"efi/boot/bootx64.efi", "setup.exe", "sources/big.cab",
+                          "sources/boot.wim", "sources/install.swm", "sources/install2.swm",
+                          media.UNATTEND_PATH})
+        for name in ("efi/boot/bootx64.efi", "setup.exe", "sources/big.cab"):
+            self.assertEqual((out / name).read_bytes(), (root / name).read_bytes())
+        wimlib("verify", out / "sources/install.swm", f"--ref={out}/sources/install*.swm")
+
+        wim.extract_paths(out / "sources/boot.wim", 2, [media.SYSTEM_HIVE], out)
+        hive = customize._HiveEditor(out / "SYSTEM")
+        for name in ("BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck"):
+            self.assertEqual(hive.get_dword(r"Setup\LabConfig", name), 1)
+
+    @unittest.skipUnless(all(shutil.which(c) for c in ("sgdisk", "mkfs.vfat", "mcopy", "mmd")),
+                         "needs gdisk, dosfstools and mtools")
+    def test_full_partition_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            big = Path(d) / "big"
+            with open(big, "wb") as f:
+                f.truncate(80 << 20)
+            t = target.ImageTarget(Path(d) / "out.img", 40 << 20, d, target.MEDIA_PARTITIONS)
+            t.partition()
+            t.format_esp(media.LABEL)
+            with self.assertRaisesRegex(WinToGoError, "could not copy sources/big"):
+                media.copy_files({"sources/big": big}, t, Reporter(io.StringIO()))
+
+    def test_nothing_to_change(self):
+        """--no-customize copies the ISO as it is."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "iso"
+            for name in ("EFI/Boot/bootx64.efi", "sources/boot.wim", "sources/install.wim"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(b"x")
+            files = media.prepare(root, wim.parse_editions(SAMPLE_XML), root / "sources/install.wim",
+                                  customize.no_options(), d, Reporter(io.StringIO()))
+            self.assertEqual(files, {p.relative_to(root).as_posix(): p
+                                     for p in root.rglob("*") if p.is_file()})
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
-"""Offline changes to the applied Windows: registry settings and an answer file.
+"""Offline changes to Windows: registry settings and an answer file.
 
 Nothing is mounted: hive files are read out of the unmounted NTFS volume with
 ntfscat, edited with hivex and written back with ntfscp (which keeps the
 file's ACLs and attributes). ntfs-3g path lookups are case-sensitive, so the
 paths below are spelled exactly as in the image.
+
+For installation media (media.py) there is no installed Windows to edit yet,
+so the settings that apply there go into the answer file instead.
 """
 
 import base64
@@ -41,6 +44,9 @@ class Options:
     password: str = ""
     locale: str = ""                   # e.g. "en-GB"; sets region/keyboard/formats
     computer_name: str = ""
+    # Installation media only; of the registry options above, only
+    # disable_bitlocker applies to it.
+    bypass_requirements: bool = True   # no TPM, Secure Boot or memory check
 
     def validate(self):
         if self.local_account:
@@ -58,6 +64,23 @@ class Options:
     def wants_unattend(self):
         return bool(self.skip_online_account or self.skip_privacy or self.local_account
                     or self.locale or self.computer_name)
+
+    @property
+    def wants_installer_unattend(self):
+        return bool(self.wants_unattend or self.disable_bitlocker)
+
+
+def installer_options():
+    """The defaults for installation media: the Windows it installs is an
+    ordinary one on an internal disk, so the portable-drive settings are off."""
+    return Options(portable=False, hide_internal_disks=False,
+                   disable_bitlocker=False, disable_hibernation=False)
+
+
+def no_options():
+    return Options(portable=False, hide_internal_disks=False, disable_bitlocker=False,
+                   disable_hibernation=False, skip_online_account=False, skip_privacy=False,
+                   bypass_requirements=False)
 
 
 def host_locale():
@@ -163,6 +186,14 @@ def _software_edits(opts, reporter):
     return edit
 
 
+def bypass_requirements(system_hive):
+    """Turn off Windows Setup's hardware checks in boot.wim's SYSTEM hive."""
+    editor = _HiveEditor(system_hive)
+    for check in ("TPM", "SecureBoot", "RAM"):
+        editor.set_dword(r"Setup\LabConfig", f"Bypass{check}Check", 1)
+    editor.commit()
+
+
 # ------------------------------------------------------------------ unattend
 
 def _encode_password(password, kind):
@@ -176,7 +207,16 @@ _COMPONENT = ('<component name="{name}" processorArchitecture="{arch}" '
               'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">')
 
 
-def build_unattend(opts, arch="amd64"):
+def _reg_add(order, key, name):
+    return ('<RunSynchronousCommand wcm:action="add">'
+            f"<Order>{order}</Order>"
+            f'<Path>reg.exe add "{key}" /v {name} /t REG_DWORD /d 1 /f</Path>'
+            "</RunSynchronousCommand>")
+
+
+def build_unattend(opts, arch="amd64", installer=False):
+    """The answer file; for installation media (installer=True) it also makes
+    the registry settings that apply() makes offline."""
     def component(name, body):
         return _COMPONENT.format(name=name, arch=arch) + body + "</component>"
 
@@ -184,6 +224,19 @@ def build_unattend(opts, arch="amd64"):
     if opts.computer_name:
         specialize.append(component("Microsoft-Windows-Shell-Setup",
                                     f"<ComputerName>{escape(opts.computer_name)}</ComputerName>"))
+
+    if installer:
+        commands = []
+        if opts.skip_online_account:
+            commands.append((r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE", "BypassNRO"))
+        if opts.disable_bitlocker:
+            commands.append((r"HKLM\SYSTEM\CurrentControlSet\Control\BitLocker",
+                             "PreventDeviceEncryption"))
+        if commands:
+            specialize.append(component(
+                "Microsoft-Windows-Deployment",
+                "<RunSynchronous>" + "".join(_reg_add(i, *c) for i, c in enumerate(commands, 1))
+                + "</RunSynchronous>"))
 
     oobe_system = []
     if opts.locale:

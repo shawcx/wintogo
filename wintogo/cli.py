@@ -1,4 +1,5 @@
-"""Command-line interface; the GUI runs `create --json` through pkexec."""
+"""Command-line interface; the GUI runs `create --json` or `installer --json`
+through pkexec."""
 
 import argparse
 import json
@@ -34,9 +35,8 @@ def cmd_disks(args):
               f"{d.vendor} {d.model}" + (f"  [{flags}]" if flags else ""))
 
 
-def load_options(args):
-    """Customization options from --config JSON (file or '-' for stdin) plus flags."""
-    opts = customize.Options()
+def load_options(args, opts):
+    """Add --config JSON (file or '-' for stdin) and flags to the default options."""
     data = None
     if args.stdin_control:
         data = json.loads(sys.stdin.readline() or "{}")
@@ -48,9 +48,7 @@ def load_options(args):
                 raise WinToGoError(f"unknown option in config: {key}")
             setattr(opts, key, value)
     if args.no_customize:
-        opts = customize.Options(portable=False, hide_internal_disks=False,
-                                 disable_bitlocker=False, disable_hibernation=False,
-                                 skip_online_account=False, skip_privacy=False)
+        opts = customize.no_options()
     if args.account:
         opts.local_account = args.account
     if args.locale:
@@ -72,8 +70,24 @@ def watch_for_cancel():
 
 
 def cmd_create(args):
+    options = load_options(args, customize.Options())
+    build(args, options, lambda reporter, **common: pipeline.create(
+        args.iso, args.edition, args.target, reporter, vhdx=args.vhdx, **common))
+
+
+def cmd_installer(args):
+    options = load_options(args, customize.installer_options())
+    if args.keep_requirements:
+        options.bypass_requirements = False
+    if args.no_bitlocker:
+        options.disable_bitlocker = True
+    build(args, options, lambda reporter, **common: pipeline.create_installer(
+        args.iso, args.target, reporter, **common))
+
+
+def build(args, options, run):
+    """Confirm, then run a pipeline and report how it went."""
     reporter = JsonReporter() if args.json else Reporter()
-    options = load_options(args)
     if args.stdin_control:
         watch_for_cancel()
     if pipeline.is_device(args.target) and not args.yes:
@@ -84,9 +98,8 @@ def cmd_create(args):
             raise WinToGoError("aborted")
     size = int(args.size * pipeline.GIB) if args.size else None
     try:
-        pipeline.create(args.iso, args.edition, args.target, reporter,
-                        options=options, image_size=size, workdir=args.workdir,
-                        allow_non_usb=args.allow_non_usb, vhdx=args.vhdx)
+        run(reporter, options=options, image_size=size, workdir=args.workdir,
+            allow_non_usb=args.allow_non_usb)
     except WinToGoError as e:
         if args.json:
             reporter.error(str(e))
@@ -101,8 +114,28 @@ def cmd_create(args):
         print(f"==> done: {args.target}", file=sys.stderr)
 
 
+def add_build_arguments(p):
+    p.add_argument("--iso", required=True)
+    p.add_argument("--target", required=True,
+                   help=f"whole-disk device (e.g. {'/dev/disk4' if IS_MACOS else '/dev/sdb'}) or image file")
+    p.add_argument("--size", type=float, help="image file size in GiB (default: just big enough)")
+    p.add_argument("--workdir", help="where to put temporary files")
+    p.add_argument("--allow-non-usb", action="store_true", help="allow a target that isn't a USB disk")
+    p.add_argument("--account", help="create this local administrator account (no password; "
+                                      "use --config for one)")
+    p.add_argument("--locale", help="region and keyboard, e.g. en-GB, or 'auto' for this system's")
+    p.add_argument("--computer-name")
+    p.add_argument("--config", help="JSON file (or '-' for stdin) with customization options, "
+                                    "including 'password'")
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask before wiping a device")
+    p.add_argument("--json", action="store_true", help="report progress as JSON lines")
+    p.add_argument("--stdin-control", action="store_true", help=argparse.SUPPRESS)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="wintogo", description="Install Windows To Go onto a USB drive.")
+    parser = argparse.ArgumentParser(
+        prog="wintogo", description="Install Windows To Go onto a USB drive, or make a USB "
+                                    "drive that installs Windows on a PC.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("editions", help="list the Windows editions in an ISO")
@@ -116,28 +149,24 @@ def main(argv=None):
     p.set_defaults(func=cmd_disks)
 
     p = sub.add_parser("create", help="install Windows onto a drive or into an image file")
-    p.add_argument("--iso", required=True)
+    add_build_arguments(p)
     p.add_argument("--edition", required=True, help="edition index or exact name")
-    p.add_argument("--target", required=True,
-                   help=f"whole-disk device (e.g. {'/dev/disk4' if IS_MACOS else '/dev/sdb'}) or image file")
     p.add_argument("--vhdx", action="store_true",
                    help="install Windows into a virtual disk file (\\windows.vhdx) on the drive "
                         "and boot that")
-    p.add_argument("--size", type=float, help="image file size in GiB (default: just big enough)")
-    p.add_argument("--workdir", help="where to put temporary files")
-    p.add_argument("--allow-non-usb", action="store_true", help="allow a target that isn't a USB disk")
-    p.add_argument("--account", help="create this local administrator account (no password; "
-                                      "use --config for one)")
-    p.add_argument("--locale", help="region and keyboard, e.g. en-GB, or 'auto' for this system's")
-    p.add_argument("--computer-name")
-    p.add_argument("--config", help="JSON file (or '-' for stdin) with customization options, "
-                                    "including 'password'")
     p.add_argument("--no-customize", action="store_true",
                    help="apply the image as-is: no registry changes and no answer file")
-    p.add_argument("-y", "--yes", action="store_true", help="don't ask before wiping a device")
-    p.add_argument("--json", action="store_true", help="report progress as JSON lines")
-    p.add_argument("--stdin-control", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_create)
+
+    p = sub.add_parser("installer", help="make a USB drive (or image file) that runs Windows Setup")
+    add_build_arguments(p)
+    p.add_argument("--keep-requirements", action="store_true",
+                   help="let Setup refuse PCs without a TPM, Secure Boot or enough memory")
+    p.add_argument("--no-bitlocker", action="store_true",
+                   help="stop the installed Windows from encrypting its disk by itself")
+    p.add_argument("--no-customize", action="store_true",
+                   help="change nothing: a plain copy of the ISO, hardware checks included")
+    p.set_defaults(func=cmd_installer)
 
     args = parser.parse_args(argv)
     setup_environment()

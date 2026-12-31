@@ -1,6 +1,7 @@
 """The main window: the two choices that matter, the options folded away
 below them, and a progress page that takes over while installing."""
 
+import dataclasses
 import getpass
 import importlib.util
 import shutil
@@ -15,7 +16,7 @@ gi.require_version("Adw", "1")
 gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
-from ..core import customize, disks, iso, pipeline  # noqa: E402
+from ..core import customize, disks, iso, media, pipeline  # noqa: E402
 from ..core.util import DEPS_PREFIX, IS_MACOS, WinToGoError  # noqa: E402
 from . import style  # noqa: E402
 from .job import Job, log_path  # noqa: E402
@@ -50,6 +51,12 @@ VHDX_STEP_WEIGHTS = {"source": 3, "partition": 2, "apply": 40, "customize": 2, "
                      "vhdx": 10, "copy": 37, "finish": 5}
 STAGED_VHDX_STEP_WEIGHTS = {"source": 2, "partition": 1, "apply": 30, "customize": 1, "boot": 1,
                             "vhdx": 7, "copy": 13, "finish": 0, "write": 45}
+# Making installation media. Extracting the ISO for an image file takes a
+# while; for a drive it's mounted.
+INSTALLER_STEP_WEIGHTS = {"source": 1, "prepare": 14, "partition": 2, "copy": 80, "finish": 3}
+INSTALLER_IMAGE_STEP_WEIGHTS = {"source": 25, "prepare": 35, "partition": 1, "copy": 38, "finish": 1}
+STAGED_INSTALLER_STEP_WEIGHTS = {"source": 1, "prepare": 14, "partition": 1, "copy": 14,
+                                 "finish": 0, "write": 70}
 # qemu-img is only needed for a virtual disk, so it isn't in DEPENDENCIES.
 QEMU_IMG_INSTALL = "brew install qemu" if IS_MACOS else "sudo apt install qemu-utils"
 # What the progress page lists before the backend reports each step (it
@@ -59,6 +66,9 @@ STEP_LABELS = {"source": "Reading the Windows image", "partition": "Partitioning
                "boot": "Installing boot files", "vhdx": "Building the virtual disk",
                "copy": "Copying the virtual disk into place", "finish": "Finishing",
                "write": "Writing to the drive"}
+INSTALLER_STEP_LABELS = STEP_LABELS | {
+    "source": "Reading the ISO", "prepare": "Preparing Windows Setup",
+    "copy": "Copying the installation files"}
 # Steps this big show their own percentage as well.
 STEP_PERCENT_WEIGHT = 10
 
@@ -195,7 +205,7 @@ class StepRow(Gtk.Box):
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Windows To Go")
-        self.set_default_size(640, 820)
+        self.set_default_size(640, 870)
         # Breakpoints need a minimum size to work from.
         self.set_size_request(360, 480)
         global _style_installed
@@ -278,6 +288,7 @@ class MainWindow(Adw.ApplicationWindow):
         form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=28,
                        margin_top=8, margin_bottom=28, margin_start=18, margin_end=18)
         form.append(self._build_hero())
+        form.append(self._build_mode_switch())
 
         choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         # The tiles' buttons expand downwards; keep that inside the tiles.
@@ -301,8 +312,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         title = Gtk.Label(label="Windows To Go", xalign=0)
         title.add_css_class("hero-title")
-        subtitle = Gtk.Label(label="Install a portable Windows that boots from a USB drive",
-                             xalign=0, wrap=True)
+        subtitle = self.hero_subtitle = Gtk.Label(xalign=0, wrap=True)
         subtitle.add_css_class("hero-subtitle")
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
         text.append(title)
@@ -312,6 +322,16 @@ class MainWindow(Adw.ApplicationWindow):
         hero.append(tile)
         hero.append(text)
         return hero
+
+    def _build_mode_switch(self):
+        portable = Gtk.ToggleButton(label="Portable Windows", active=True)
+        self.installer_button = Gtk.ToggleButton(label="Installer USB", group=portable)
+        self.installer_button.connect("toggled", lambda *_: self.update_state())
+        box = Gtk.Box(homogeneous=True)
+        box.add_css_class("linked")
+        box.append(portable)
+        box.append(self.installer_button)
+        return box
 
     def _build_source_tile(self):
         tile = self.source_tile = ChoiceTile()
@@ -386,6 +406,17 @@ class MainWindow(Adw.ApplicationWindow):
         for row in (self.disks_switch, self.bitlocker_switch, self.hibernate_switch):
             self.wtg_row.add_row(row)
 
+        self.installer_row = Adw.ExpanderRow(title="Installing on a PC", use_markup=False)
+        self.installer_row.add_prefix(Gtk.Image(icon_name="computer-symbolic"))
+        self.requirements_switch = Adw.SwitchRow(
+            title="Skip the Windows 11 hardware checks",
+            subtitle="Installs without a TPM 2.0, Secure Boot or 4 GB of memory", active=True)
+        self.pc_bitlocker_switch = Adw.SwitchRow(
+            title="Prevent automatic BitLocker encryption",
+            subtitle="Otherwise Windows may encrypt the PC's disk by itself")
+        for row in (self.requirements_switch, self.pc_bitlocker_switch):
+            self.installer_row.add_row(row)
+
         self.vhdx_switch = Adw.SwitchRow(
             title="Install into a virtual disk file",
             subtitle="Windows lives in windows.vhdx on the drive, so it's one file "
@@ -394,12 +425,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         for switch in (self.online_switch, self.privacy_switch, self.region_switch,
                        self.disks_switch, self.bitlocker_switch, self.hibernate_switch,
-                       self.vhdx_switch):
+                       self.requirements_switch, self.pc_bitlocker_switch, self.vhdx_switch):
             switch.connect("notify::active", lambda *_: self.update_state())
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.append(heading)
-        box.append(_boxed_list(self.setup_row, self.wtg_row, self.vhdx_switch))
+        box.append(_boxed_list(self.setup_row, self.wtg_row, self.installer_row,
+                               self.vhdx_switch))
         return box
 
     def _build_progress(self):
@@ -486,8 +518,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.cancel_button = Gtk.Button(label="Cancel")
         self.cancel_button.add_css_class("cancel-button")
         self.cancel_button.connect("clicked", lambda *_: self._cancel())
-        self.start_button = Gtk.Button(child=Adw.ButtonContent(
-            label="Install", icon_name="document-save-symbolic"))
+        self.start_content = Adw.ButtonContent(icon_name="document-save-symbolic")
+        self.start_button = Gtk.Button(child=self.start_content)
         self.start_button.add_css_class("suggested-action")
         self.start_button.connect("clicked", lambda *_: self._confirm_start())
         self.primary_button = Gtk.Button()
@@ -516,6 +548,21 @@ class MainWindow(Adw.ApplicationWindow):
         return self.editions[i] if 0 <= i < len(self.editions) else None
 
     @property
+    def installer_mode(self):
+        """Making a drive that installs Windows, rather than one that runs it."""
+        return self.installer_button.get_active()
+
+    @property
+    def vhdx(self):
+        return self.vhdx_switch.get_active() and not self.installer_mode
+
+    def _source_name(self):
+        """What goes onto the drive. Installation media has every edition."""
+        if not self.installer_mode:
+            return self.edition.name
+        return f"Windows {11 if self.edition.is_windows_11 else 10} installer"
+
+    @property
     def disk(self):
         path = self.drive_action.get_state().get_string()
         return next((d for d in self.disks if d.path == path), None)
@@ -524,7 +571,7 @@ class MainWindow(Adw.ApplicationWindow):
         """What stops an install, as (what to do, more detail), or None."""
         image_mode = self.image_switch.get_active()
         if not self.iso_path:
-            then = "" if image_mode or self.disk else "Then the USB drive to install onto"
+            then = "" if image_mode or self.disk else "Then the USB drive to write to"
             return "Choose a Windows ISO", then
         if not self.edition:
             return "Reading the Windows image…", ""
@@ -535,8 +582,8 @@ class MainWindow(Adw.ApplicationWindow):
             return "Plug in a USB drive", "It shows up here when you do"
         elif self.disk.size < self._required_bytes(self.edition):
             need = disks.human_size(self._required_bytes(self.edition))
-            return "This drive is too small", f"{self.edition.name} needs at least {need}"
-        if self.vhdx_switch.get_active() and shutil.which("qemu-img") is None:
+            return "This drive is too small", f"{self._source_name()} needs at least {need}"
+        if self.vhdx and shutil.which("qemu-img") is None:
             return "A virtual disk needs qemu-img", f"Install it with: {QEMU_IMG_INSTALL}"
         try:
             self._options().validate()
@@ -545,7 +592,12 @@ class MainWindow(Adw.ApplicationWindow):
         return None
 
     def _required_bytes(self, edition):
-        return pipeline.required_bytes(edition, self.vhdx_switch.get_active())
+        if self.installer_mode:
+            try:
+                return media.required_bytes(self.iso_path)
+            except OSError:  # the ISO has gone; the backend says so
+                return 0
+        return pipeline.required_bytes(edition, self.vhdx)
 
     def _target_name(self):
         if self.image_switch.get_active():
@@ -554,11 +606,20 @@ class MainWindow(Adw.ApplicationWindow):
 
     def update_state(self):
         image_mode = self.image_switch.get_active()
+        installer = self.installer_mode
+        self.hero_subtitle.set_text(
+            "Make a USB drive that installs Windows on a PC" if installer else
+            "Install a portable Windows that boots from a USB drive")
+        self.wtg_row.set_visible(not installer)
+        self.vhdx_switch.set_visible(not installer)
+        self.installer_row.set_visible(installer)
+        self.start_content.set_label("Create" if installer else "Install")
         self._update_source_tile()
         self._update_target_tile(image_mode)
 
         self.setup_row.set_subtitle(self._setup_summary())
-        self.wtg_row.set_subtitle(self._wtg_summary())
+        self.wtg_row.set_subtitle(_summary(self._wtg_parts()))
+        self.installer_row.set_subtitle(_summary(self._installer_parts()))
         account = self.account_row.get_text().strip()
         name = self.name_row.get_text().strip()
         _toggle_class(self.account_row, "error", not _valid(local_account=account))
@@ -570,10 +631,10 @@ class MainWindow(Adw.ApplicationWindow):
         if problem:
             title, detail = problem
         elif image_mode:
-            title = f"{self.edition.name} → {self._target_name()}"
+            title = f"{self._source_name()} → {self._target_name()}"
             detail = "Nothing is erased, and no password is needed"
         else:
-            title = f"{self.edition.name} → {self._target_name()}"
+            title = f"{self._source_name()} → {self._target_name()}"
             detail = f"Erases everything on {self.disk.path} ({disks.human_size(self.disk.size)})"
         self._set_footer(title, detail, install=True)
         self.start_button.set_sensitive(problem is None)
@@ -587,10 +648,11 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             edition = self.edition
             tile.show("1 · INSTALL", "media-optical-symbolic",
-                      edition.name if edition else "Reading the image…",
+                      self._source_name() if edition else "Reading the image…",
                       Path(self.iso_path).name, empty=edition is None)
         self.edition_spinner.set_visible(loading)
-        self.edition_button.set_visible(len(self.editions) > 1)
+        # Windows Setup asks for the edition itself.
+        self.edition_button.set_visible(len(self.editions) > 1 and not self.installer_mode)
         self.iso_button.set_label("Change ISO…" if self.iso_path else "Choose ISO…")
         _toggle_class(self.iso_button, "suggested-action", not self.iso_path)
         _toggle_class(self.iso_button, "flat", bool(self.iso_path))
@@ -635,8 +697,8 @@ class MainWindow(Adw.ApplicationWindow):
             return None
         if edition and disk.size < self._required_bytes(edition):
             need = disks.human_size(self._required_bytes(edition))
-            return f"Too small: {edition.name} needs at least {need}", True
-        if disk.size < pipeline.RECOMMENDED_MIN:
+            return f"Too small: {self._source_name()} needs at least {need}", True
+        if disk.size < pipeline.RECOMMENDED_MIN and not self.installer_mode:
             return "Little room left for apps and files; 64 GB or more is recommended", False
         if disk.mountpoints:
             return "Mounted; it will be unmounted first", False
@@ -659,9 +721,10 @@ class MainWindow(Adw.ApplicationWindow):
                                           (self.hibernate_switch, "no hibernation"))
                 if switch.get_active()]
 
-    def _wtg_summary(self):
-        parts = self._wtg_parts()
-        return _sentence(" · ".join(parts)) if parts else "All off"
+    def _installer_parts(self):
+        return [text for switch, text in ((self.requirements_switch, "no TPM or Secure Boot needed"),
+                                          (self.pc_bitlocker_switch, "no BitLocker"))
+                if switch.get_active()]
 
     def _set_footer(self, title, detail="", *, install=False, cancel=False,
                     secondary=None, primary=None):
@@ -783,7 +846,8 @@ class MainWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_CONTINUE
 
     def _choose_image(self, *_):
-        dialog = Gtk.FileDialog(title="Save disk image", initial_name="windows-to-go.img")
+        name = "windows-installer.img" if self.installer_mode else "windows-to-go.img"
+        dialog = Gtk.FileDialog(title="Save disk image", initial_name=name)
         dialog.save(self, None, self._image_chosen)
 
     def _image_chosen(self, dialog, result):
@@ -797,11 +861,18 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------ running
 
     def _options(self):
-        return customize.Options(
-            portable=True,
-            hide_internal_disks=self.disks_switch.get_active(),
-            disable_bitlocker=self.bitlocker_switch.get_active(),
-            disable_hibernation=self.hibernate_switch.get_active(),
+        if self.installer_mode:
+            options = customize.installer_options()
+            options.bypass_requirements = self.requirements_switch.get_active()
+            options.disable_bitlocker = self.pc_bitlocker_switch.get_active()
+        else:
+            options = customize.Options(
+                portable=True,
+                hide_internal_disks=self.disks_switch.get_active(),
+                disable_bitlocker=self.bitlocker_switch.get_active(),
+                disable_hibernation=self.hibernate_switch.get_active())
+        return dataclasses.replace(
+            options,
             skip_online_account=self.online_switch.get_active(),
             skip_privacy=self.privacy_switch.get_active(),
             local_account=self.account_row.get_text().strip(),
@@ -816,13 +887,15 @@ class MainWindow(Adw.ApplicationWindow):
             return
         disk = self.disk
         body = (f"Everything on {disk.path} ({disks.human_size(disk.size)}) will be permanently "
-                f"deleted and replaced with {self.edition.name}.")
+                f"deleted and replaced with {'the ' if self.installer_mode else ''}"
+                f"{self._source_name()}.")
         if disk.mountpoints:
             body += ("\n\nThis drive is in use right now: it is mounted at "
                      + ", ".join(disk.mountpoints) + ". Make sure nothing on it is needed.")
         dialog = Adw.AlertDialog(heading=f"Erase {_disk_name(disk)}?", body=body)
         dialog.add_response("cancel", "Cancel")
-        dialog.add_response("erase", "Erase and Install")
+        dialog.add_response("erase", "Erase and Create" if self.installer_mode
+                            else "Erase and Install")
         dialog.set_response_appearance("erase", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
@@ -842,13 +915,18 @@ class MainWindow(Adw.ApplicationWindow):
         if not image_mode and self.disk.mountpoints:
             if not self._unmount(self.disk):
                 return
-        vhdx = self.vhdx_switch.get_active()
+        vhdx = self.vhdx
         staged = IS_MACOS and not image_mode
-        self._weights = {(False, False): STEP_WEIGHTS, (True, False): STAGED_STEP_WEIGHTS,
-                         (False, True): VHDX_STEP_WEIGHTS,
-                         (True, True): STAGED_VHDX_STEP_WEIGHTS}[staged, vhdx]
+        if self.installer_mode:
+            self._weights = (INSTALLER_IMAGE_STEP_WEIGHTS if image_mode else
+                             STAGED_INSTALLER_STEP_WEIGHTS if staged else INSTALLER_STEP_WEIGHTS)
+        else:
+            self._weights = {(False, False): STEP_WEIGHTS, (True, False): STAGED_STEP_WEIGHTS,
+                             (False, True): VHDX_STEP_WEIGHTS,
+                             (True, True): STAGED_VHDX_STEP_WEIGHTS}[staged, vhdx]
         self._show_progress_page(image_mode)
-        self.job = Job(iso=self.iso_path, edition_index=self.edition.index, target=target,
+        edition_index = None if self.installer_mode else self.edition.index
+        self.job = Job(iso=self.iso_path, edition_index=edition_index, target=target,
                        vhdx=vhdx, as_root=not image_mode, options=self._options().__dict__,
                        on_event=self._on_event, on_exit=self._on_exit, log_path=log_path())
 
@@ -856,16 +934,18 @@ class MainWindow(Adw.ApplicationWindow):
         name = self._target_name()
         self.run_icon.set_from_icon_name(
             "document-save-symbolic" if image_mode else "drive-removable-media-symbolic")
-        self.run_title.set_text(f"{self.edition.name} → {name}")
-        vhdx = ["in windows.vhdx"] if self.vhdx_switch.get_active() else []
-        self.run_detail.set_text(" · ".join([self._setup_summary()] + self._wtg_parts() + vhdx))
+        self.run_title.set_text(f"{self._source_name()} → {name}")
+        parts = self._installer_parts() if self.installer_mode else self._wtg_parts()
+        vhdx = ["in windows.vhdx"] if self.vhdx else []
+        self.run_detail.set_text(" · ".join([self._setup_summary()] + parts + vhdx))
 
         while child := self.steps_box.get_first_child():
             self.steps_box.remove(child)
         self._step_rows = {}
+        labels = INSTALLER_STEP_LABELS if self.installer_mode else STEP_LABELS
         for step, weight in self._weights.items():
             if weight:
-                label = f"Installing {self.edition.name}" if step == "apply" else STEP_LABELS[step]
+                label = f"Installing {self.edition.name}" if step == "apply" else labels[step]
                 row = self._step_rows[step] = StepRow(label, weight >= STEP_PERCENT_WEIGHT)
                 self.steps_box.append(row)
 
@@ -982,16 +1062,20 @@ class MainWindow(Adw.ApplicationWindow):
             if image_mode:
                 self.status_label.set_text("The image is ready")
                 self.detail_label.set_text(f"Saved to {_tilde(self.image_path)}")
-                self._set_footer("", "Boot it with wintogo-vm, or write it to a drive at least "
+                command = "wintogo-vm --install-disk" if self.installer_mode else "wintogo-vm"
+                self._set_footer("", f"Boot it with {command}, or write it to a drive at least "
                                  "as large", secondary=("Show in Folder", self._show_image),
                                  primary=("Done", self._back))
             else:
-                self.status_label.set_text("Windows is ready")
+                self.status_label.set_text("The installer is ready" if self.installer_mode
+                                           else "Windows is ready")
                 self.detail_label.set_text("The drive was ejected; you can unplug it" if IS_MACOS
                                            else "You can unplug the drive")
+                then = ("Windows Setup asks which disk to install on."
+                        if self.installer_mode else "The first start takes a few minutes.")
                 self._set_footer("", "Plug the drive into a PC and choose it in the boot menu "
-                                 "(usually F12, F11, F9 or Esc at power-on). The first start "
-                                 "takes a few minutes.", primary=("Done", self._back))
+                                 f"(usually F12, F11, F9 or Esc at power-on). {then}",
+                                 primary=("Done", self._back))
         elif error == "cancelled":
             if current:
                 current.set_state("stopped")
@@ -1000,13 +1084,14 @@ class MainWindow(Adw.ApplicationWindow):
             self.detail_label.set_text(
                 f"Stopped while {_lower_first(current.label.get_text())}" if current else "")
             self._set_footer("", "The unfinished image was deleted" if image_mode else
-                             "The drive is unusable until you install again",
+                             "The drive may be unusable until you do this again",
                              primary=("Back", self._back))
         else:
             if current:
                 current.set_state("failed")
             self._set_outcome("error")
-            self.status_label.set_text("Installation failed")
+            self.status_label.set_text("Making the installer failed" if self.installer_mode
+                                       else "Installation failed")
             self.detail_label.set_text(error or "Unknown error")
             self._set_footer("", f"The full log is in {_tilde(log_path())}",
                              secondary=("Back", self._back), primary=("Try Again", self._retry))
@@ -1039,9 +1124,9 @@ class MainWindow(Adw.ApplicationWindow):
         if self.job is None:
             return False
         dialog = Adw.AlertDialog(
-            heading="Stop installing?",
-            body="The drive will be left unusable until you install again.")
-        dialog.add_response("continue", "Keep Installing")
+            heading="Stop now?",
+            body="The drive may be left unusable until you do this again.")
+        dialog.add_response("continue", "Keep Going")
         dialog.add_response("stop", "Stop")
         dialog.set_response_appearance("stop", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_close_response("continue")
@@ -1123,6 +1208,10 @@ def _tilde(path):
 
 def _sentence(text):
     return text[:1].upper() + text[1:]
+
+
+def _summary(parts):
+    return _sentence(" · ".join(parts)) if parts else "All off"
 
 
 def _lower_first(text):

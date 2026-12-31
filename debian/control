@@ -15,12 +15,15 @@ Depends: ${misc:Depends}, ${python3:Depends},
          pkexec | policykit-1
 Recommends: qemu-utils
 Suggests: qemu-system-x86, ovmf
-Description: install Windows To Go onto a USB drive from Linux
+Description: make Windows To Go and Windows installer USB drives from Linux
  Applies a Windows 10 or 11 edition from an ISO onto a USB drive (or a
  disk image file) so that it boots on any UEFI PC, Secure Boot included,
  without a Windows machine or VM. It partitions the drive, applies the
  image with wimlib, edits the offline registry and answer file for
  first-time setup, and writes the boot files and BCD store itself.
+ .
+ It can also make a USB drive that installs Windows on a PC, optionally
+ without Windows 11's TPM and Secure Boot checks or a Microsoft account.
  .
  Windows can also be installed into a VHDX file on the drive and booted
  from there (needs qemu-utils). wintogo-vm boots a drive or image in QEMU

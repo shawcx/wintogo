@@ -9,6 +9,10 @@ Layout (GPT, UEFI only), matching what Windows Setup creates:
 The disk and partition GUIDs are chosen here, because the BCD store refers to
 partitions by them.
 
+Installation media (media.py) gets a single FAT32 partition instead, typed as
+basic data: Windows Setup gives an ESP no drive letter, so it wouldn't find
+its own files there, and firmware boots removable drives from either.
+
 For image files nothing is mounted and no root is needed: the ESP is written
 in place with mtools, and the NTFS partition is built as a separate sparse
 file (mkntfs and wimlib can't write at an offset) and copied in at the end.
@@ -33,6 +37,15 @@ TYPE_ESP = "ef00"
 TYPE_MSR = "0c01"
 TYPE_BASIC_DATA = "0700"
 
+# (size in MiB or 0 for the rest, type, the Layout field with its GUID, name).
+# Partition 1 is the FAT32 one the firmware boots from.
+WINTOGO_PARTITIONS = (
+    (ESP_MIB, TYPE_ESP, "esp_guid", "EFI system partition"),
+    (MSR_MIB, TYPE_MSR, "msr_guid", "Microsoft reserved partition"),
+    (0, TYPE_BASIC_DATA, "win_guid", "Basic data partition"),
+)
+MEDIA_PARTITIONS = ((0, TYPE_BASIC_DATA, "win_guid", "Windows installer"),)
+
 
 @dataclass
 class Layout:
@@ -47,24 +60,23 @@ class Layout:
 class Target:
     """Common partitioning logic; subclasses say where the bytes go."""
 
-    def __init__(self, path):
+    def __init__(self, path, partitions=WINTOGO_PARTITIONS):
         self.path = str(path)
+        self.partitions = partitions
         self.layout = Layout()
 
     def partition(self):
         run(["sgdisk", "--zap-all", self.path], check=False)
         lay = self.layout
-        run(["sgdisk",
-             "--clear",
-             f"--disk-guid={lay.disk_guid}",
-             f"--new=1:2048:+{ESP_MIB}M", f"--typecode=1:{TYPE_ESP}",
-             f"--partition-guid=1:{lay.esp_guid}", "--change-name=1:EFI system partition",
-             f"--new=2:0:+{MSR_MIB}M", f"--typecode=2:{TYPE_MSR}",
-             f"--partition-guid=2:{lay.msr_guid}", "--change-name=2:Microsoft reserved partition",
-             "--new=3:0:0", f"--typecode=3:{TYPE_BASIC_DATA}",
-             f"--partition-guid=3:{lay.win_guid}", "--change-name=3:Basic data partition",
-             self.path])
-        for number in (1, 2, 3):
+        cmd = ["sgdisk", "--clear", f"--disk-guid={lay.disk_guid}"]
+        for number, (size_mib, typecode, guid, name) in enumerate(self.partitions, 1):
+            start = 2048 if number == 1 else 0
+            end = f"+{size_mib}M" if size_mib else "0"
+            cmd += [f"--new={number}:{start}:{end}", f"--typecode={number}:{typecode}",
+                    f"--partition-guid={number}:{getattr(lay, guid)}",
+                    f"--change-name={number}:{name}"]
+        run([*cmd, self.path])
+        for number in range(1, len(self.partitions) + 1):
             info = run(["sgdisk", f"--info={number}", self.path])
             first = last = None
             for line in info.splitlines():
@@ -76,12 +88,13 @@ class Target:
                 raise WinToGoError(f"could not read partition {number} of {self.path}")
             lay.extents[number] = (first, last - first + 1)
 
-    def format_esp(self):
+    def format_esp(self, label="SYSTEM", cluster_sectors=1):
+        """Format partition 1 as FAT32; cluster_sectors=None suits large ones."""
         raise NotImplementedError
 
     @property
     def esp_mtools(self):
-        """The mtools -i argument that addresses the ESP."""
+        """The mtools -i argument that addresses the ESP (partition 1)."""
         raise NotImplementedError
 
     @property
@@ -92,11 +105,19 @@ class Target:
     def format_windows(self, label="Windows"):
         raise NotImplementedError
 
+    def flush(self):
+        """Wait for what was written to partition 1 to reach the drive."""
+
     def finish(self, reporter):
         pass
 
     def cleanup(self):
         pass
+
+
+def _fat32_args(label, cluster_sectors):
+    clusters = ["-s", str(cluster_sectors)] if cluster_sectors else []
+    return ["mkfs.vfat", "-F", "32", *clusters, "-n", label]
 
 
 class DeviceTarget(Target):
@@ -109,8 +130,8 @@ class DeviceTarget(Target):
 
     RULES_DIR = Path("/run/udev/rules.d")
 
-    def __init__(self, path):
-        super().__init__(path)
+    def __init__(self, path, partitions=WINTOGO_PARTITIONS):
+        super().__init__(path, partitions)
         self._rule = self.RULES_DIR / f"90-wintogo-{Path(path).name}.rules"
 
     def inhibit_automount(self):
@@ -144,7 +165,7 @@ class DeviceTarget(Target):
         for _ in range(20):
             out = run(["lsblk", "-lnpo", "NAME,TYPE", self.path])
             parts = [line.split()[0] for line in out.splitlines() if line.split()[1:] == ["part"]]
-            if len(parts) == 3:
+            if len(parts) == len(self.partitions):
                 return parts
             time.sleep(0.25)
         raise WinToGoError(f"partitions on {self.path} did not appear")
@@ -153,8 +174,17 @@ class DeviceTarget(Target):
     def esp_mtools(self):
         return self._parts[0]
 
-    def format_esp(self):
-        run(["mkfs.vfat", "-F", "32", "-s", "1", "-n", "SYSTEM", self._parts[0]])
+    def format_esp(self, label="SYSTEM", cluster_sectors=1):
+        run([*_fat32_args(label, cluster_sectors), self._parts[0]])
+
+    def flush(self):
+        fd = os.open(self._parts[0], os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            raise WinToGoError(f"writing to {self.path} failed: {e.strerror}") from None
+        finally:
+            os.close(fd)
 
     @property
     def windows_volume(self):
@@ -174,8 +204,8 @@ class DeviceTarget(Target):
 
 
 class ImageTarget(Target):
-    def __init__(self, path, size_bytes, workdir):
-        super().__init__(path)
+    def __init__(self, path, size_bytes, workdir, partitions=WINTOGO_PARTITIONS):
+        super().__init__(path, partitions)
         self.size_bytes = size_bytes
         self.workdir = Path(workdir)
         self._win_file = self.workdir / "windows-partition.img"
@@ -191,12 +221,11 @@ class ImageTarget(Target):
         start, _ = self.layout.extents[1]
         return f"{self.path}@@{start * SECTOR}"
 
-    def format_esp(self):
+    def format_esp(self, label="SYSTEM", cluster_sectors=1):
         start, count = self.layout.extents[1]
         # mkfs.vfat warns that the file is larger than the block count we
         # give it, which is intended; only its exit status matters.
-        run(["mkfs.vfat", "-F", "32", "-s", "1", "-n", "SYSTEM",
-             f"--offset={start}", self.path, str(count * SECTOR // 1024)])
+        run([*_fat32_args(label, cluster_sectors), f"--offset={start}", self.path, str(count * SECTOR // 1024)])
 
     @property
     def windows_volume(self):
@@ -214,6 +243,8 @@ class ImageTarget(Target):
              self._win_file])
 
     def finish(self, reporter):
+        if not self._win_file.exists():
+            return  # installation media has no Windows partition
         start, _ = self.layout.extents[3]
         reporter.log("copying the Windows partition into the image")
         sparse_copy(self._win_file, self.path, start * SECTOR, reporter)
@@ -235,18 +266,20 @@ class StagedDeviceTarget(ImageTarget):
     drive is ejected.
     """
 
-    def __init__(self, disk, workdir):
-        super().__init__(Path(workdir) / "disk.img", disk.size, workdir)
+    def __init__(self, disk, workdir, partitions=WINTOGO_PARTITIONS):
+        super().__init__(Path(workdir) / "disk.img", disk.size, workdir, partitions)
         self.device = disk.path
         # The raw node bypasses the buffer cache, which is much faster.
         self.raw_device = disk.path.replace("/dev/disk", "/dev/rdisk", 1)
 
     def finish(self, reporter):
         reporter.step("write", "Writing to the drive")
-        win_start, _ = self.layout.extents[3]
         # The image holds the partition tables and the ESP; the Windows
-        # partition is still in its own file.
-        sources = [(Path(self.path), 0), (self._win_file, win_start * SECTOR)]
+        # partition, if there is one, is still in its own file.
+        sources = [(Path(self.path), 0)]
+        if self._win_file.exists():
+            win_start, _ = self.layout.extents[3]
+            sources.append((self._win_file, win_start * SECTOR))
         total = sum(length for src, _ in sources for _, length in file_extents(src))
         done = 0
 
@@ -263,7 +296,7 @@ class StagedDeviceTarget(ImageTarget):
             os.fsync(fd)
         finally:
             os.close(fd)
-        self._win_file.unlink()
+        self._win_file.unlink(missing_ok=True)
         Path(self.path).unlink()
         # Closing the device made macOS read the new partition table, and it
         # may mount what it found; ejecting unmounts and flushes the drive.

@@ -11,9 +11,11 @@ from .util import IS_MACOS, WinToGoError, run
 # WIM header layout (little-endian): magic at 0, XML resource header at 72.
 # A resource header is 7 bytes of stored size, 1 flag byte, 8 bytes of
 # offset and 8 bytes of original size. The XML is always stored uncompressed.
+# The index of the image that boots is a 32-bit number at 120 (0: none).
 WIM_MAGIC = b"MSWIM\0\0\0"
 WIM_HEADER_SIZE = 208
 XML_RESHDR_OFFSET = 72
+BOOT_INDEX_OFFSET = 120
 
 ARCHITECTURES = {0: "x86", 5: "arm", 9: "x64", 12: "arm64"}
 
@@ -86,6 +88,14 @@ def read_editions(wim_path):
         return parse_editions(_decode_xml(f.read(size)))
 
 
+def boot_index(wim_path):
+    """The index of the image a boot.wim boots, or 0 if none is marked."""
+    with open(wim_path, "rb") as f:
+        header = f.read(WIM_HEADER_SIZE)
+    _xml_location(header)  # checks that this is a WIM
+    return struct.unpack_from("<I", header, BOOT_INDEX_OFFSET)[0]
+
+
 def read_editions_from_stream(stream):
     """List the images in a WIM/ESD streamed sequentially (e.g. from 7z -so).
 
@@ -107,7 +117,7 @@ def read_editions_from_stream(stream):
     return parse_editions(_decode_xml(raw))
 
 
-_PROGRESS_RE = re.compile(r"(\d+(?:\.\d+)?) (\w+) of (\d+(?:\.\d+)?) (\w+) \((\d+)%\) done")
+_PROGRESS_RE = re.compile(r"(\d+(?:\.\d+)?) (\w+) of (\d+(?:\.\d+)?) (\w+) \((\d+)%\) (?:done|written)")
 
 
 def apply_image(wim_path, index, target, reporter):
@@ -116,8 +126,14 @@ def apply_image(wim_path, index, target, reporter):
     wimlib's NTFS-3G mode writes the volume directly, keeping security
     descriptors, reparse points, short names and alternate data streams.
     """
+    _run_with_progress(["apply", wim_path, index, target], "Extracting file data",
+                       "applying the Windows image failed", reporter)
+
+
+def _run_with_progress(args, prefix, failure, reporter):
+    """Run wimlib-imagex, reporting its progress lines that start with prefix."""
     proc = subprocess.Popen(
-        ["wimlib-imagex", "apply", str(wim_path), str(index), str(target)],
+        ["wimlib-imagex", *(str(a) for a in args)],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -138,7 +154,7 @@ def apply_image(wim_path, index, target, reporter):
             if not line:
                 continue
             m = _PROGRESS_RE.search(line)
-            if m and line.startswith("Extracting file data"):
+            if m and line.startswith(prefix):
                 reporter.progress(int(m.group(5)) / 100,
                                   f"{m.group(1)} {m.group(2)} of {m.group(3)} {m.group(4)}")
             else:
@@ -147,15 +163,35 @@ def apply_image(wim_path, index, target, reporter):
         proc.kill()
         proc.wait()
         raise
+    proc.stdout.close()
     if proc.wait() != 0:
         detail = "\n".join(tail)
         if IS_MACOS and "without support for NTFS-3G" in detail:
             # Homebrew's wimlib is built that way.
             detail += "\nBuild one that can with macos/build-deps.sh."
-        raise WinToGoError("applying the Windows image failed:\n" + detail)
+        raise WinToGoError(f"{failure}:\n{detail}")
 
 
 def extract_paths(wim_path, index, paths, dest_dir):
     """Extract files or directories from an image, without ACLs, into dest_dir."""
     run(["wimlib-imagex", "extract", wim_path, str(index), *paths,
          f"--dest-dir={dest_dir}", "--no-acls", "--no-attributes"])
+
+
+def replace_file(wim_path, index, local, path):
+    """Put a local file at path in an image, replacing what's there."""
+    quote = '"' if "'" in str(local) else "'"
+    run(["wimlib-imagex", "update", wim_path, str(index),
+         f"--command=add {quote}{local}{quote} {path}"])
+
+
+def export_wim(src, dest, reporter):
+    """Copy every image into a new WIM without solid compression."""
+    _run_with_progress(["export", src, "all", dest, "--compress=LZX"], "Archiving file data",
+                       "recompressing the Windows image failed", reporter)
+
+
+def split_wim(src, first_part, part_mib, reporter):
+    """Split into first_part and siblings (install.swm, install2.swm...)."""
+    _run_with_progress(["split", src, first_part, part_mib], "Splitting WIM",
+                       "splitting the Windows image failed", reporter)

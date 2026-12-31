@@ -2,6 +2,8 @@
 
 With vhdx=True, Windows goes into a virtual disk file on the drive instead
 of straight onto its NTFS partition (see vhdx.py).
+
+create_installer() makes installation media instead (see media.py).
 """
 
 import os
@@ -10,8 +12,9 @@ import stat
 import tempfile
 from pathlib import Path
 
-from . import bootfiles, customize, disks, iso, vhdx as vhdx_mod, wim
-from .target import ESP_MIB, MIB, MSR_MIB, SECTOR, DeviceTarget, ImageTarget, StagedDeviceTarget
+from . import bootfiles, customize, disks, iso, media, vhdx as vhdx_mod, wim
+from .target import (ESP_MIB, MEDIA_PARTITIONS, MIB, MSR_MIB, SECTOR, DeviceTarget, ImageTarget,
+                     StagedDeviceTarget)
 from .util import IS_MACOS, WinToGoError, require
 
 GIB = 1 << 30
@@ -23,6 +26,8 @@ RECOMMENDED_MIN = 64 * 1000**3
 REQUIRED_COMMANDS = ("wimlib-imagex", "sgdisk", "mkfs.vfat", "mcopy", "mkntfs", "ntfscat", "ntfscp")
 # macOS attaches the ISO itself; Linux reads it with 7z unless running as root.
 REQUIRED_COMMANDS += ("diskutil",) if IS_MACOS else ("7z",)
+INSTALLER_COMMANDS = tuple(c for c in REQUIRED_COMMANDS if not c.startswith(("ntfs", "mkntfs"))) \
+    + ("mmd", "mdir")
 
 
 def is_device(path):
@@ -67,15 +72,11 @@ def _check_staging_space(work, edition, vhdx=False):
                            "use --workdir to put it elsewhere")
 
 
-def create(iso_path, edition_choice, output, reporter, *, options=None,
-           image_size=None, workdir=None, allow_non_usb=False, vhdx=False):
-    require(*REQUIRED_COMMANDS, *(vhdx_mod.REQUIRED_COMMANDS if vhdx else ()))
-    options = options or customize.Options()
-    options.validate()
+def _open_output(output, workdir, allow_non_usb):
+    """Check the output; return its Disk (None for an image file) and a new
+    work directory."""
     os.environ["MTOOLS_SKIP_CHECK"] = "1"
-    device = is_device(output)
-
-    if device:
+    if is_device(output):
         disk = disks.check_target(output, allow_non_usb=allow_non_usb)
         base = workdir or "/var/tmp"
         if IS_MACOS and disk.sector_size != 512:
@@ -89,7 +90,16 @@ def create(iso_path, edition_choice, output, reporter, *, options=None,
         # Image builds extract install.wim (several GB) and stage the Windows
         # partition, so work next to the output rather than in a tmpfs /tmp.
         base = workdir or Path(output).resolve().parent
-    work = Path(tempfile.mkdtemp(prefix="wintogo.", dir=base))
+    return disk, Path(tempfile.mkdtemp(prefix="wintogo.", dir=base))
+
+
+def create(iso_path, edition_choice, output, reporter, *, options=None,
+           image_size=None, workdir=None, allow_non_usb=False, vhdx=False):
+    require(*REQUIRED_COMMANDS, *(vhdx_mod.REQUIRED_COMMANDS if vhdx else ()))
+    options = options or customize.Options()
+    options.validate()
+    disk, work = _open_output(output, workdir, allow_non_usb)
+    device = disk is not None
     target = vdisk = None
 
     try:
@@ -153,6 +163,68 @@ def create(iso_path, edition_choice, output, reporter, *, options=None,
             vdisk.build(reporter)
             reporter.step("copy", "Copying the virtual disk into place")
             vdisk.copy_to(target.windows_volume, reporter)
+
+        reporter.step("finish", "Finishing")
+        target.finish(reporter)
+    except BaseException:
+        if target is not None:
+            target.cleanup()
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def create_installer(iso_path, output, reporter, *, options=None,
+                     image_size=None, workdir=None, allow_non_usb=False):
+    """ISO -> USB drive (or image) that runs Windows Setup.
+
+    Everything is prepared before the drive is touched, so a bad ISO or a
+    full disk leaves it as it was.
+    """
+    require(*INSTALLER_COMMANDS)
+    options = options or customize.installer_options()
+    options.validate()
+    if not os.path.isfile(iso_path):
+        raise WinToGoError(f"ISO not found: {iso_path}")
+    disk, work = _open_output(output, workdir, allow_non_usb)
+    target = None
+
+    try:
+        need = media.required_bytes(iso_path)
+        size = disk.size if disk else image_size or need
+        if size < need:
+            raise WinToGoError(f"{output} is too small: {disks.human_size(size)}, "
+                               f"need at least {disks.human_size(need)}")
+        staging = media.staging_bytes(iso_path, extract=not IS_MACOS and os.geteuid() != 0)
+        if not disk or IS_MACOS:
+            staging += need  # the image itself, or macOS's copy of the drive
+        free = shutil.disk_usage(work).free
+        if free < staging:
+            raise WinToGoError(f"preparing the files in {work.parent} needs "
+                               f"{disks.human_size(staging)} free but it has "
+                               f"{disks.human_size(free)}; use --workdir to put them elsewhere")
+
+        reporter.step("source", "Reading the ISO")
+        with iso.open_tree(iso_path, work, reporter) as root:
+            install_image = iso.install_image_in(root, iso_path)
+            editions = wim.read_editions(install_image)
+            reporter.log(", ".join(e.name for e in editions))
+
+            reporter.step("prepare", "Preparing Windows Setup")
+            files = media.prepare(root, editions, install_image, options, work, reporter)
+
+            reporter.step("partition", "Partitioning and formatting")
+            if disk is None:
+                target = ImageTarget(output, size, work, MEDIA_PARTITIONS)
+            elif IS_MACOS:
+                target = StagedDeviceTarget(disk, work, MEDIA_PARTITIONS)
+            else:
+                target = DeviceTarget(output, MEDIA_PARTITIONS)
+            target.partition()
+            target.format_esp(media.LABEL, cluster_sectors=None)
+
+            reporter.step("copy", "Copying the installation files")
+            media.copy_files(files, target, reporter)
 
         reporter.step("finish", "Finishing")
         target.finish(reporter)

@@ -38,6 +38,7 @@ RESET=0
 DISPLAY_OPT=()
 VIRTIO=0
 DISK_BUS=usb
+INSTALL_DISK=
 VIRTIO_WIN=${VIRTIO_WIN:-}
 VIRTIO_WIN_URL=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
 
@@ -61,6 +62,9 @@ Options:
       --disk BUS        attach the Windows disk as 'usb' (default) or 'virtio'
                         (faster; needs the virtio storage driver already bound,
                         see below)
+      --install-disk F  for an installer USB: also attach the qcow2 file F as an
+                        internal disk to install onto, created (80 GB, sparse)
+                        if it doesn't exist; once installed, the VM boots it
       --virtio-win ISO  with --virtio: attach this virtio-win driver ISO as a
                         CD (default: found in /usr/share/virtio-win or
                         ~/Downloads)
@@ -92,6 +96,7 @@ while (($#)); do
         -s|--snapshot)       MODE=snapshot ;;
         -n|--no-secure-boot) SECURE_BOOT=0 ;;
         --disk)              DISK_BUS=${2:?}; shift ;;
+        --install-disk)      INSTALL_DISK=${2:?}; shift ;;
         --virtio-win)        VIRTIO_WIN=${2:?}; shift ;;
         --virtio)            VIRTIO=1 ;;
         --headless)          DISPLAY_OPT=(-display none -vnc :0) ;;
@@ -207,11 +212,19 @@ esac
 # ------------------------------------------------------------------ devices
 
 if [[ $DISK_BUS == usb ]]; then
-    disk_dev=(-device usb-storage,bus=xhci.0,drive=stick,bootindex=0)
+    disk_dev=(-device usb-storage,bus=xhci.0,drive=stick,bootindex=1)
 else
-    disk_dev=(-device virtio-blk-pci,drive=stick,bootindex=0)
+    disk_dev=(-device virtio-blk-pci,drive=stick,bootindex=1)
     log "Windows disk on virtio: if it stops with INACCESSIBLE_BOOT_DEVICE, boot once"
     log "  with --virtio over USB (drivers installed), then try --disk virtio again"
+fi
+
+# First in the boot order: while it's blank the firmware moves on to the USB
+# disk, and after installing, Setup's restarts continue from it.
+if [[ -n $INSTALL_DISK ]]; then
+    [[ -e $INSTALL_DISK ]] || qemu-img create -q -f qcow2 "$INSTALL_DISK" 80G
+    disk_dev+=(-drive "if=none,id=internal,format=qcow2,file=${INSTALL_DISK//,/,,}"
+               -device nvme,drive=internal,serial=internal,bootindex=0)
 fi
 
 if ((VIRTIO)); then

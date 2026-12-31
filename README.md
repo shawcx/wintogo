@@ -1,7 +1,9 @@
 # wintogo
 
 Install a full, bootable Windows 10/11 onto a USB drive — Windows To Go —
-from Linux or macOS. No Windows machine or VM needed.
+from Linux or macOS. No Windows machine or VM needed. It also makes ordinary
+[installer USB drives](#installer-usb), as Rufus does, that skip Windows 11's
+TPM and Secure Boot checks and the Microsoft account at first start.
 
 **Status: experimental.** Drives it builds have been booted in QEMU (UEFI,
 Secure Boot), not yet on a range of real PCs, and only Pro editions have
@@ -62,8 +64,8 @@ slowly from them.
 wintogo-gui [windows.iso]
 ```
 
-Choose the ISO, edition and USB drive, adjust the first-time setup options,
-and press Install. Writing to a drive asks for your password (pkexec; on
+Pick "Portable Windows" or "Installer USB", choose the ISO, edition and USB
+drive, adjust the options, and press Install (or Create). Writing to a drive asks for your password (pkexec; on
 macOS, sudo with a password dialog). The "Create a disk image file instead"
 switch builds a raw image without root, e.g. for testing in QEMU.
 
@@ -78,6 +80,7 @@ sudo wintogo create --iso Win11.iso --edition "Windows 11 Pro" --target /dev/sdX
      --account alice --locale auto
 wintogo create --iso Win11.iso --edition 6 --target test.img     # no root needed
 sudo wintogo create --iso Win11.iso --edition 6 --target /dev/sdX --vhdx
+sudo wintogo installer --iso Win11.iso --target /dev/sdX --account alice
 ```
 
 From a checkout (and on macOS) the programs are `bin/wintogo`,
@@ -87,7 +90,36 @@ From a checkout (and on macOS) the programs are `bin/wintogo`,
 Options that include a password go in a JSON file (`--config opts.json`, or
 `--config -` for stdin), using the field names of `customize.Options`.
 
+## Installer USB
+
+`wintogo installer` (in the GUI, "Installer USB") makes a drive that installs
+Windows on a PC. Windows Setup runs as usual and asks for the edition and the
+disk; by default:
+
+- **Hardware checks are off:** Setup doesn't require a TPM 2.0, Secure Boot
+  or 4 GB of memory (the `LabConfig` settings in `boot.wim`).
+  `--keep-requirements` leaves them on.
+- **First-time setup is shortened:** no Microsoft account or network needed,
+  and the license and privacy pages are answered. `--account`, `--locale` and
+  `--computer-name` work as they do for `create`.
+- **BitLocker is left alone.** `--no-bitlocker` stops the installed Windows
+  from encrypting its disk by itself.
+
+`--no-customize` copies the ISO unchanged.
+
+The drive has a single FAT32 partition, which boots on any UEFI PC with Secure
+Boot on or off; legacy BIOS boot isn't supported. An `install.wim` over 4 GB is
+split into `.swm` files, as Microsoft recommends. That takes about the size of
+the ISO in free space in `/var/tmp` (`--workdir` moves it), twice that plus the
+image itself when building an image file.
+
+The checks are only skipped when booting from the drive, not when running
+`setup.exe` from it to upgrade an existing Windows. If you set an account
+password, the drive holds it in readable form, so wipe the drive or keep it safe.
+
 ## What it does
+
+For a Windows To Go drive:
 
 1. Reads `sources/install.wim|esd` from the ISO (loop-mounted as root,
    extracted with 7z otherwise; attached read-only on macOS).
@@ -132,6 +164,12 @@ The image itself is not modified: changes go to `test.img.overlay.qcow2`, kept b
 `--reset` starts over, `--snapshot` discards changes on exit, `--write` writes
 into the image. For a real drive, changes are discarded on exit unless you
 pass `--write`.
+
+To try an installer USB, give the VM a disk to install onto (it has no TPM):
+
+```
+wintogo-vm --install-disk pc.qcow2 installer.img
+```
 
 Devices are emulated hardware Windows has drivers for. For speed, once the
 [virtio-win drivers](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso)

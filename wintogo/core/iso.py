@@ -50,7 +50,7 @@ def read_editions(iso_path):
         # Attaching is quick and needs no root, and the WIM's metadata can
         # then be read directly instead of streaming the whole file.
         with _attached(iso_path) as root:
-            return wim.read_editions(_install_image_in(root, iso_path))
+            return wim.read_editions(install_image_in(root, iso_path))
     inner = find_install_image(iso_path)
     proc = subprocess.Popen(["7z", "x", "-so", str(iso_path), inner],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -72,21 +72,16 @@ def open_install_image(iso_path, workdir, reporter):
     """
     if IS_MACOS:
         with _attached(iso_path, workdir) as root:
-            yield _install_image_in(root, iso_path)
+            yield install_image_in(root, iso_path)
         return
     inner = find_install_image(iso_path)
     if os.geteuid() == 0:
-        mountpoint = tempfile.mkdtemp(prefix="iso.", dir=workdir)
-        run(["mount", "-o", "loop,ro", iso_path, mountpoint])
-        try:
+        with _loop_mounted(iso_path, workdir) as root:
             # The mounted UDF volume can spell the path differently again.
-            path = _find_case_insensitive(Path(mountpoint), inner)
+            path = find_file(root, inner)
             if path is None:
                 raise WinToGoError(f"{inner} not found in mounted ISO")
             yield path
-        finally:
-            run(["umount", mountpoint], check=False)
-            os.rmdir(mountpoint)
     else:
         reporter.log(f"extracting {inner} from the ISO")
         dest = Path(workdir) / "iso"
@@ -96,6 +91,41 @@ def open_install_image(iso_path, workdir, reporter):
             yield path
         finally:
             path.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def open_tree(iso_path, workdir, reporter):
+    """Yield a directory holding all of the ISO's files, not to be modified.
+
+    Like open_install_image, it is only extracted when it can't be mounted.
+    """
+    if IS_MACOS:
+        with _attached(iso_path, workdir) as root:
+            yield root
+    elif os.geteuid() == 0:
+        _check_iso(iso_path)
+        with _loop_mounted(iso_path, workdir) as root:
+            yield root
+    else:
+        _check_iso(iso_path)
+        reporter.log("extracting the ISO")
+        dest = Path(workdir) / "iso"
+        run(["7z", "x", "-y", "-bso0", "-bsp0", f"-o{dest}", iso_path])
+        try:
+            yield dest
+        finally:
+            shutil.rmtree(dest, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _loop_mounted(iso_path, workdir):
+    mountpoint = tempfile.mkdtemp(prefix="iso.", dir=workdir)
+    run(["mount", "-o", "loop,ro", iso_path, mountpoint])
+    try:
+        yield Path(mountpoint)
+    finally:
+        run(["umount", mountpoint], check=False)
+        os.rmdir(mountpoint)
 
 
 @contextlib.contextmanager
@@ -127,15 +157,17 @@ def _attached(iso_path, workdir=None):
             os.rmdir(parent)
 
 
-def _install_image_in(root, iso_path):
+def install_image_in(root, iso_path):
+    """The path of the install image below the ISO's root."""
     for candidate in INSTALL_IMAGES:
-        path = _find_case_insensitive(root, candidate)
+        path = find_file(root, candidate)
         if path is not None:
             return path
     raise _no_install_image(iso_path)
 
 
-def _find_case_insensitive(base, relative):
+def find_file(base, relative):
+    """The path of a file below base, matched case-insensitively, or None."""
     path = base
     for part in Path(relative).parts:
         matches = [p for p in path.iterdir() if p.name.lower() == part.lower()]

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Windows To Go
-Comment=Install Windows onto a USB drive
+Comment=Install Windows onto a USB drive, or make a Windows installer drive
 Exec=wintogo-gui %f
 Icon=io.github.wintogo
 Terminal=false

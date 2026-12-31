@@ -5,8 +5,8 @@
      packaged backend as "pkexec /usr/bin/python3 /usr/share/wintogo/bin/wintogo". -->
 <policyconfig>
   <action id="io.github.wintogo.write-drive">
-    <description>Install Windows onto a USB drive</description>
-    <message>Authentication is required to erase the drive and install Windows on it</message>
+    <description>Write Windows to a USB drive</description>
+    <message>Authentication is required to erase the drive and write Windows to it</message>
     <icon_name>io.github.wintogo</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>

@@ -22,10 +22,14 @@ ASKPASS = BIN / "wintogo-askpass"
 
 
 class Job:
+    """edition_index=None makes installation media instead of Windows To Go."""
+
     def __init__(self, *, iso, edition_index, target, as_root, options,
                  on_event, on_exit, vhdx=False, log_path=None):
-        argv = [sys.executable, str(BACKEND), "create", "--json", "--stdin-control", "--yes",
-                "--iso", str(iso), "--edition", str(edition_index), "--target", str(target)]
+        argv = [sys.executable, str(BACKEND), "installer" if edition_index is None else "create",
+                "--json", "--stdin-control", "--yes", "--iso", str(iso), "--target", str(target)]
+        if edition_index is not None:
+            argv += ["--edition", str(edition_index)]
         if vhdx:
             argv.append("--vhdx")
         launcher = Gio.SubprocessLauncher.new(
